@@ -200,28 +200,42 @@ class TestBarePaths:
 class TestTables:
     TABLE = "| Name | Value |\n|------|-------|\n| foo | 42 |\n| bar | 99 |"
 
-    def test_table_becomes_one_phrase_counting_body_rows(self):
+    def test_table_is_spoken_as_its_cell_text_without_numbers(self):
         result = filter_text(f"Here.\n\n{self.TABLE}\n\nDone.")
-        assert result == "Here. table of 2 rows. Done."
+        assert result == "Here. Name, Value. foo. bar. Done."
 
-    def test_header_and_separator_are_not_counted(self):
-        assert filter_text("| a | b |\n|---|---|\n| 1 | x |\n| 2 | y |\n| 3 | z |") == "table of 3 rows."
+    def test_header_is_spoken_and_separator_is_not(self):
+        assert filter_text("| a | b |\n|---|---|\n| x | y |") == "a, b. x, y."
 
-    def test_zero_body_rows(self):
-        assert filter_text("| a | b |\n|---|---|\nNext.") == "table of 0 rows. Next."
+    def test_zero_body_rows_speaks_the_header(self):
+        assert filter_text("| a | b |\n|---|---|\nNext.") == "a, b. Next."
 
-    def test_one_row_is_singular(self):
-        assert filter_text("| a | b |\n|---|---|\n| 1 | 2 |") == "table of 1 row."
+    def test_row_of_only_numbers_is_skipped(self):
+        assert filter_text("| a | b |\n|---|---|\n| 1 | 2 |\n| x | 3 |") == "a, b. x."
+
+    def test_numbers_of_every_shape_are_dropped(self):
+        text = "| a | b | c | d | e | f |\n|---|---|---|---|---|---|\n| -3.5 | 1 234 | 10% | 12:30 | 2026-10-23 | $5 |"
+        assert filter_text(text) == "a, b, c, d, e, f."
+
+    def test_number_next_to_a_word_leaves_the_word(self):
+        assert filter_text("| a |\n|---|\n| 42 ms |") == "a. ms."
+
+    def test_digit_inside_a_word_stays(self):
+        assert filter_text("| a | b |\n|---|---|\n| mp3 | IPv6 |") == "a, b. mp3, IPv6."
+
+    def test_cyrillic_cells(self):
+        text = "| Сервис | Порт | Статус |\n|---|---|---|\n| шлюз | 8080 | работает |"
+        assert filter_text(text) == "Сервис, Порт, Статус. шлюз, работает."
 
     def test_caption_line_above_is_kept(self):
-        assert filter_text(f"Results by host:\n{self.TABLE}") == "Results by host: table of 2 rows."
+        assert filter_text(f"Results by host:\n{self.TABLE}") == "Results by host: Name, Value. foo. bar."
 
     def test_heading_line_above_is_kept(self):
-        assert filter_text(f"## Results\n{self.TABLE}") == "Results table of 2 rows."
+        assert filter_text(f"## Results\n{self.TABLE}") == "Results Name, Value. foo. bar."
 
     def test_two_tables_in_one_reply(self):
-        text = "One\n| a | b |\n|---|---|\n| 1 | 2 |\n\nTwo\n| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |"
-        assert filter_text(text) == "One table of 1 row. Two table of 2 rows."
+        text = "One\n| a | b |\n|---|---|\n| x | 2 |\n\nTwo\n| c | d |\n| --- | --- |\n| y | 3 |\n| z | 4 |"
+        assert filter_text(text) == "One a, b. x. Two c, d. y. z."
 
     def test_table_inside_a_fenced_block_says_nothing(self):
         text = f"Look:\n```\n{self.TABLE}\n```\nOk."
@@ -236,59 +250,50 @@ class TestTables:
 
     def test_separator_must_match_the_header_width(self):
         text = "| a | b | c |\n|---|---|\n| 1 | 2 |"
-        assert "table of" not in filter_text(text)
+        assert filter_text(text) != "a, b, c."
 
     def test_alignment_colons_in_the_separator(self):
-        assert filter_text("| a | b |\n|:--|--:|\n| 1 | 2 |") == "table of 1 row."
+        assert filter_text("| a | b |\n|:--|--:|\n| x | 2 |") == "a, b. x."
 
     def test_table_without_outer_pipes(self):
-        assert filter_text("a | b | c\n--|--|--\n1 | 2 | 3\n4 | 5 | 6") == "table of 2 rows."
+        assert filter_text("a | b | c\n--|--|--\nx | 2 | 3\n4 | y | 6") == "a, b, c. x. y."
 
     def test_header_and_separator_of_the_same_width_is_a_table_whatever_the_header_says(self):
         # CommonMark: a header line over a separator of the same cell count IS a table, so
-        # "Total: 5 | 6" over "---|---" is a table of 0 rows. Prose is not guessed at.
-        # (Reverses the 9.39.8 test that called it prose.)
-        assert filter_text("Total: 5 | 6\n---|---\nok") == "table of 0 rows. ok"
+        # "Total: 5 | 6" over "---|---" is a table; its header says "Total", the numbers go.
+        assert filter_text("Total: 5 | 6\n---|---\nok") == "Total. ok"
 
-    def test_three_cells_over_three_dashes_is_a_table_of_zero_rows_then_prose(self):
-        assert filter_text("Choose A | B | C\n---|---|---\nnext.") == "table of 0 rows. next."
-
-    def test_two_column_table_without_outer_pipes(self):
-        assert filter_text("a | b\n--|--\n1 | 2\n3 | 4") == "table of 2 rows."
+    def test_three_cells_over_three_dashes_is_a_table_then_prose(self):
+        assert filter_text("Choose A | B | C\n---|---|---\nnext.") == "Choose A, B, C. next."
 
     def test_single_column_table_with_outer_pipes(self):
-        assert filter_text("| a |\n|---|\n| 1 |") == "table of 1 row."
-        assert filter_text("| a |\n|---|\n| 1 |\n| 2 |\n| 3 |") == "table of 3 rows."
+        assert filter_text("| a |\n|---|\n| x |\n| 2 |\n| y |") == "a. x. y."
 
     def test_separator_without_a_pipe_never_makes_a_single_column_table(self):
-        assert "table of" not in filter_text("a |\n---\nafter")
+        assert filter_text("a |\n---\nafter") == "a | after"
 
     def test_pipe_led_row_wider_than_the_header_plus_one_is_prose(self):
-        text = "| a | b |\n|---|---|\n| 1 | 2 |\n| also | prose | with | pipes |\nafter"
-        assert filter_text(text) == "table of 1 row. | also | prose | with | pipes | after"
+        text = "| a | b |\n|---|---|\n| x | 2 |\n| also | prose | with | pipes |\nafter"
+        assert filter_text(text) == "a, b. x. | also | prose | with | pipes | after"
 
     def test_pipe_led_row_with_fewer_cells_or_one_extra_is_a_row(self):
-        text = "| a | b |\n|---|---|\n| 1 |\n| 2 | 3 | 4 |"
-        assert filter_text(text) == "table of 2 rows."
+        text = "| a | b |\n|---|---|\n| x |\n| y | z | w |"
+        assert filter_text(text) == "a, b. x. y, z, w."
 
     def test_sentence_with_a_pipe_under_a_table_is_not_a_row(self):
-        text = "| a | b |\n|---|---|\n| 1 | 2 |\nNote: x | y\nafter"
-        assert filter_text(text) == "table of 1 row. Note: x | y after"
-
-    def test_row_without_outer_pipes_needs_the_header_width(self):
-        text = "a | b | c\n--|--|--\n1 | 2 | 3\nsee x | y\nafter"
-        assert filter_text(text) == "table of 1 row. see x | y after"
+        text = "| a | b |\n|---|---|\n| x | 2 |\nNote: x | y\nafter"
+        assert filter_text(text) == "a, b. x. Note: x | y after"
 
     def test_pipe_inside_inline_code_is_not_a_column(self):
-        text = "a | b | c\n--|--|--\n`x|y` | 2 | 3\n4 | 5 | 6"
-        assert filter_text(text) == "table of 2 rows."
+        text = "a | b | c\n--|--|--\n`x|y` | 2 | 3"
+        assert filter_text(text) == "a, b, c. x|y."
 
-    def test_urls_in_cells_do_not_break_the_count(self):
-        text = "| a | b |\n|---|---|\n|https://x.example/a|y|\n| [z](https://q.example) | w |"
-        assert filter_text(text) == "table of 2 rows."
+    def test_link_in_a_cell_keeps_its_text(self):
+        text = "| a | b |\n|---|---|\n|https://x.example/a| [docs](https://q.example) |"
+        assert filter_text(text) == "a, b. docs ."
 
-    def test_document_filter_says_the_same_phrase(self):
-        assert filter_document(f"Results:\n{self.TABLE}\nAfter.") == "Results: table of 2 rows. After."
+    def test_document_filter_speaks_the_cells_too(self):
+        assert filter_document(f"Results:\n{self.TABLE}\nAfter.") == "Results: Name, Value. foo. bar. After."
 
 
 class TestUrlsInParentheses:

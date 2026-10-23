@@ -6,7 +6,7 @@ in the old tts-lib.sh with a single Python function.
 
 Two entry points:
   filter_text()     - for Claude's live responses (strips agent boilerplate)
-  filter_document() - for reading files aloud (strips frontmatter, tables, etc.)
+  filter_document() - for reading files aloud (strips frontmatter, table markup, etc.)
 
 Both share a common base via _filter_markdown().
 """
@@ -286,14 +286,55 @@ def _is_table_row(line: str, head: str) -> bool:
     return not head.strip().startswith("|") and cells == width
 
 
-def _summarize_tables(text: str) -> str:
-    """Replace each Markdown table with "table of N rows." (N = body rows).
+def _split_cells(line: str) -> list[str]:
+    """Cells of a pipe row, outer pipes dropped; a pipe inside backticks or escaped is text."""
+    line = line.strip()
+    line = line[1:] if line.startswith("|") else line
+    line = line[:-1] if line.endswith("|") and not line.endswith("\\|") else line
+    cells: list[str] = []
+    cell = ""
+    in_code = False
+    prev = ""
+    for ch in line:
+        if ch == "`":
+            in_code = not in_code
+        if ch == "|" and not in_code and prev != "\\":
+            cells.append(cell)
+            cell = ""
+        else:
+            cell += ch
+        prev = ch
+    cells.append(cell)
+    return cells
+
+
+# A number standing alone in a cell: 42, -3.5, 1 234, 10%, 12:30, 2026-10-23, $5.
+# A digit inside a word (mp3, IPv6, S3) is part of the word and stays.
+_CELL_NUMBER_RE = re.compile(
+    r"(?<![^\W\d_])[-+\u2212\u00b1~\u2248<>\u2264\u2265$\u20ac\u20bd#]?\d(?:[\d.,:/%-]|\s(?=\d))*(?![^\W\d_])"
+)
+
+
+def _spoken_row(line: str) -> str:
+    """The text of a table row: numbers dropped, cells left with no letters skipped."""
+    spoken = []
+    for cell in _split_cells(line):
+        cell = _CELL_NUMBER_RE.sub("", cell)
+        cell = " ".join(cell.split()).strip(" .,;:")
+        if any(ch.isalpha() for ch in cell):
+            spoken.append(cell)
+    return f"{', '.join(spoken)}." if spoken else ""
+
+
+def _speak_tables(text: str) -> str:
+    """Replace each Markdown table with the text of its cells, one phrase per row.
 
     A table is a header line, a separator line of dashes and pipes with the same number of
     cells, then the rows up to the first line that is not one. A pipe in a sentence, or a
     rule of dashes without pipes, starts nothing; a sentence under a table that happens to
     hold a pipe is not a row. The line above a table (a caption or a heading) is left
-    alone, so it is kept.
+    alone, so it is kept. The header is spoken, the separator is not; numbers in cells are
+    dropped, so a column of figures says nothing and a row of only figures is skipped.
     """
     lines = text.split("\n")
     out: list[str] = []
@@ -301,11 +342,12 @@ def _summarize_tables(text: str) -> str:
     while i < len(lines):
         head = lines[i]
         if i + 1 < len(lines) and _is_table_header(head, lines[i + 1]):
+            rows = [head]
             j = i + 2
             while j < len(lines) and _is_table_row(lines[j], head):
+                rows.append(lines[j])
                 j += 1
-            rows = j - (i + 2)
-            out.append(f"table of {rows} {'row' if rows == 1 else 'rows'}.")
+            out.extend(spoken for spoken in map(_spoken_row, rows) if spoken)
             i = j
         else:
             out.append(head)
@@ -393,11 +435,12 @@ def _filter_markdown(text: str, *, drop_long_code: bool = False) -> str:
     """
 
     # Code and tables first, whole, before anything can cut across their lines: fenced
-    # blocks (also when unclosed), then tables (as one phrase), then long inline spans.
+    # blocks (also when unclosed), then tables (their cell text, without numbers), then
+    # long inline spans.
     # A fence used to be removed after the HTML-tag pass, which could eat a fence line
     # and let the code under it be spoken.
     text = _remove_fences(text)
-    text = _summarize_tables(text)
+    text = _speak_tables(text)
     # PR and issue numbers while a GitHub link still says which kind it is.
     text = _speak_refs(text)
     # Links and images before long spans: a link whose text is code would otherwise lose
@@ -523,7 +566,7 @@ def filter_document(text: str) -> str:
     # Strip YAML frontmatter (--- block at start of file)
     text = re.sub(r"\A---\n[\s\S]*?\n---\n?", "", text)
 
-    # Apply shared markdown cleanup (tables become one phrase there)
+    # Apply shared markdown cleanup (tables are spoken as their cell text there)
     text = _filter_markdown(text)
 
     # Table rows the shared pass did not recognise as a table (no separator line)
