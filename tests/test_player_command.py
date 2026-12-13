@@ -3,21 +3,26 @@
 TTS Player (a desktop player with its own queue and history) used to put a script named paplay
 first in the daemon's PATH. On a Mac the daemon looks for afplay first and never found it, and
 the script read the current message id back from playback.json. config.json "player_command"
-names the player, CLAUDE_TTS_MESSAGE_ID carries the id, and CLAUDE_TTS_QUEUE_DIR lets the
-hook's `speak` hand the message to the player instead of the daemon.
+names the player, CLAUDE_TTS_MESSAGE_ID carries the id, and CLAUDE_TTS_PLAYER_URL lets the
+hook's `speak` hand the message to the player's HTTP API instead of the daemon's queue.
 """
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 import claude_code_tts.audio as audio
 import claude_code_tts.daemon as d
+from claude_code_tts import msgqueue
 from claude_code_tts.config import TTS_CONFIG_FILE
 
 
@@ -66,11 +71,58 @@ def test_daemon_runs_the_player_with_the_message_id(tmp_path: Path) -> None:
     assert seen.read_text() == f"abc123 {wav}\n"
 
 
-def test_queue_dir_follows_the_environment(tmp_path: Path) -> None:
-    code = "from claude_code_tts import msgqueue; print(msgqueue.QUEUE_DIR)"
-    env = {**os.environ, "CLAUDE_TTS_QUEUE_DIR": str(tmp_path / "hook-queue")}
+def _player(tmp_path: Path, status: int = 202):
+    """An HTTP player on a free port that keeps what /speak got."""
+    got: list[dict] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            got.append({"path": self.path, "type": self.headers["Content-Type"], "msg": json.loads(body)})
+            self.send_response(status)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, got
+
+
+def test_player_url_sends_the_message_instead_of_the_queue(tmp_path: Path, monkeypatch) -> None:
+    server, got = _player(tmp_path)
+    try:
+        monkeypatch.setattr(msgqueue, "PLAYER_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setattr(msgqueue, "QUEUE_DIR", tmp_path / "queue")
+        path, msg = msgqueue.write_message({"text": "hi", "session_id": "s"})
+    finally:
+        server.shutdown()
+    assert got == [{"path": "/speak", "type": "application/json", "msg": msg}]
+    assert (msg["text"], msg["session_id"], msg["v"]) == ("hi", "s", msgqueue.SCHEMA_VERSION)
+    assert path.name == f"{msg['timestamp']:.6f}_{msg['id']}.json"
+    assert not (tmp_path / "queue").exists()
+
+
+def test_player_refusing_or_absent_is_an_oserror(tmp_path: Path, monkeypatch) -> None:
+    server, _got = _player(tmp_path, status=400)
+    try:
+        monkeypatch.setattr(msgqueue, "PLAYER_URL", f"http://127.0.0.1:{server.server_port}")
+        with pytest.raises(OSError):
+            msgqueue.write_message({"text": "hi"})
+    finally:
+        server.shutdown()
+    monkeypatch.setattr(msgqueue, "PLAYER_URL", f"http://127.0.0.1:{server.server_port}")
+    with pytest.raises(msgqueue.PlayerUnreachable):
+        msgqueue.write_message({"text": "hi"})
+
+
+def test_player_url_follows_the_environment() -> None:
+    code = "from claude_code_tts import msgqueue; print(f'{msgqueue.PLAYER_URL}|{msgqueue.QUEUE_DIR}')"
+    env = {**os.environ, "CLAUDE_TTS_PLAYER_URL": "http://127.0.0.1:8737/"}
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
-    assert out.stdout.strip() == str(tmp_path / "hook-queue")
-    env.pop("CLAUDE_TTS_QUEUE_DIR")
+    queue = Path(os.environ["HOME"]) / ".claude-tts" / "queue"
+    assert out.stdout.strip() == f"http://127.0.0.1:8737|{queue}"
+    env.pop("CLAUDE_TTS_PLAYER_URL")
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
-    assert out.stdout.strip() == str(Path(os.environ["HOME"]) / ".claude-tts" / "queue")
+    assert out.stdout.strip() == f"|{queue}"

@@ -343,9 +343,10 @@ in its environment:
 { "player_command": ["tts-player", "sink"] }
 ```
 
-`CLAUDE_TTS_QUEUE_DIR` moves the message queue for the process that has it: such an
-application gives it to the hook's `claude-tts speak` and forwards the messages to the
-daemon's queue itself.
+`CLAUDE_TTS_PLAYER_URL` (`http://host:port`) hands the messages of the process that has it to
+such an application's HTTP API instead of the queue (`POST <url>/speak`, the message as JSON):
+the application gives it to the hook's `claude-tts speak` and forwards the messages to the
+daemon's queue itself. An unreachable application fails the write, as a failed queue write does.
 
 ### Environment variables
 

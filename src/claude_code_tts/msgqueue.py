@@ -20,15 +20,19 @@ import math
 import os
 import secrets
 import time
+import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
 from claude_code_tts.config import TTS_CONFIG_DIR
 
-# CLAUDE_TTS_QUEUE_DIR moves the queue for the process that has it: an application that sits
-# between the hooks and the daemon (a desktop player keeping the text) gives it to the hook's
-# `speak` and forwards the messages to the daemon's own queue itself.
-QUEUE_DIR = Path(os.environ.get("CLAUDE_TTS_QUEUE_DIR") or TTS_CONFIG_DIR / "queue")
+QUEUE_DIR = TTS_CONFIG_DIR / "queue"
+# CLAUDE_TTS_PLAYER_URL hands the messages of the process that has it to an external player's
+# HTTP API instead of the queue: an application that sits between the hooks and the daemon (a
+# desktop player keeping the text) gives it to the hook's `speak`, takes each message as
+# POST <url>/speak and forwards it to the daemon's own queue itself.
+PLAYER_URL = os.environ.get("CLAUDE_TTS_PLAYER_URL", "").strip().rstrip("/")
+PLAYER_TIMEOUT_S = 5.0
 
 BACKGROUND_LANE = "background"
 # A click on a page: plays before everything, and cuts off a room mid-message (see daemon.py).
@@ -112,11 +116,33 @@ def depth() -> int:
 SCHEMA_VERSION = 1
 
 
+class PlayerUnreachable(OSError):
+    """The external player (CLAUDE_TTS_PLAYER_URL) did not take the message."""
+
+
+def send_to_player(msg: dict) -> None:
+    """POST the message to the external player's /speak; any failure is PlayerUnreachable, an
+    OSError like a failed queue write, so a hook gives its spoken-store claim back."""
+    request = urllib.request.Request(
+        f"{PLAYER_URL}/speak",
+        data=json.dumps(msg).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=PLAYER_TIMEOUT_S):
+            pass
+    except (OSError, ValueError) as error:
+        raise PlayerUnreachable(f"player {PLAYER_URL} did not take the message: {error}") from error
+
+
 def write_message(fields: dict) -> tuple[Path, dict]:
     """Write one queue message; the one writer. Returns the file and the message as written.
 
     Adds "id" and "timestamp" unless the caller set them, and always "v". The timestamp is
-    rounded to the microsecond so the file name and the field agree.
+    rounded to the microsecond so the file name and the field agree. With CLAUDE_TTS_PLAYER_URL
+    the message goes to the external player instead (send_to_player) and the returned path only
+    names it: no file is written.
     """
     msg = {
         "id": fields.get("id") or secrets.token_hex(8),
@@ -125,8 +151,11 @@ def write_message(fields: dict) -> tuple[Path, dict]:
         "v": SCHEMA_VERSION,
     }
 
-    ensure_dir()
     queue_file = QUEUE_DIR / f"{msg['timestamp']:.6f}_{msg['id']}.json"
+    if PLAYER_URL:
+        send_to_player(msg)
+        return queue_file, msg
+    ensure_dir()
     tmp_file = queue_file.with_suffix(".tmp")
     tmp_file.write_text(json.dumps(msg))
     tmp_file.rename(queue_file)
